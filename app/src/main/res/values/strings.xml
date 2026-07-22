@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">Fotolocale</string>
+    <string name="shortcut_uninstall_short">Safe uninstall</string>
+    <string name="shortcut_uninstall_long">Check the vault before uninstalling</string>
+    <string name="shortcut_vault_short">Vault</string>
+    <string name="shortcut_vault_long">Open the Fotolocale vault</string>
+</resources>

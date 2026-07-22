@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- NOTE: no android.permission.INTERNET anywhere in this file.
+         The OS therefore blocks all network access for this app. -->
+
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
+    <!-- Vault bridge: signature-level, so Android grants it exclusively to an
+         app signed with this exact key. Specula is the only one. -->
+    <permission
+        android:name="com.lucrezia.fotolocale.VAULT_BRIDGE"
+        android:protectionLevel="signature" />
+
+    <application
+        android:name=".App"
+        android:allowBackup="true"
+        android:largeHeap="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Fotolocale">
+
+        <!-- configChanges: rotation and other configuration switches must not
+             recreate the activity. The navigation stack and the running video
+             player live inside the composition; recreation would destroy both
+             and dump the user back at the album list. Compose relayouts for
+             the new configuration on its own. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- Open With: offer Fotolocale for any image or video, so it can
+                 be set as the default viewer from a file manager. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
+
+        <provider
+            android:name=".VaultBridgeProvider"
+            android:authorities="com.lucrezia.fotolocale.vaultbridge"
+            android:exported="true"
+            android:readPermission="com.lucrezia.fotolocale.VAULT_BRIDGE" />
+    </application>
+</manifest>
