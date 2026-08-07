@@ -397,3 +397,90 @@ object PrefsStore {
         }
     }
 }
+
+// ---------------------------------------------------------------- resume store
+
+/**
+ * Remembers where each video was left off, so reopening one continues from
+ * that spot instead of restarting, the way VLC does.
+ *
+ * Positions are keyed by a fingerprint of size, duration and name rather than
+ * the MediaStore id. The id is reassigned when the library is rescanned or a
+ * file is overwritten, which would silently orphan every saved position; the
+ * fingerprint stays put across all of that and never writes a file path to
+ * disk. Everything is held in memory and flushed to one small JSON file, so a
+ * read during playback costs nothing.
+ */
+object ResumeStore {
+    private const val FILE_NAME = "fotolocale_resume.json"
+
+    // Below this, treat it as "barely started" and resume from the beginning:
+    // a saved 0:02 is noise, not a bookmark worth interrupting.
+    private const val MIN_RESUME_MS = 5_000L
+
+    // Within this of the end, treat the video as finished: clear it so the
+    // next open starts fresh rather than resuming two seconds before credits.
+    private const val END_GUARD_MS = 10_000L
+
+    private var cache: MutableMap<String, Long>? = null
+
+    fun keyFor(item: MediaItem): String =
+        "${item.size}:${item.durationMs}:${item.name}"
+
+    private fun load(context: Context): MutableMap<String, Long> {
+        cache?.let { return it }
+        val map = HashMap<String, Long>()
+        val f = context.getFileStreamPath(FILE_NAME)
+        if (f != null && f.exists()) {
+            try {
+                val o = JSONObject(f.readText())
+                o.keys().forEach { k -> map[k] = o.getLong(k) }
+            } catch (e: Exception) {
+                // corrupt or partial file: start clean rather than crash
+            }
+        }
+        cache = map
+        return map
+    }
+
+    private fun flush(context: Context, map: Map<String, Long>) {
+        try {
+            val root = JSONObject()
+            map.forEach { (k, v) -> root.put(k, v) }
+            context.openFileOutput(FILE_NAME, Context.MODE_PRIVATE).use {
+                it.write(root.toString().toByteArray(Charsets.UTF_8))
+            }
+        } catch (e: Exception) {
+            // best-effort persistence
+        }
+    }
+
+    /** The saved position for this video, or 0 if none is worth resuming. */
+    fun positionFor(context: Context, item: MediaItem): Long =
+        load(context)[keyFor(item)]?.takeIf { it >= MIN_RESUME_MS } ?: 0L
+
+    /**
+     * Records progress. A position near the start is not stored and a position
+     * near the end clears any existing bookmark, so a fully watched video does
+     * not stay flagged as half-watched. [durationMs] is the live length from
+     * the player, which is more reliable than the scanned metadata.
+     */
+    fun save(context: Context, item: MediaItem, positionMs: Long, durationMs: Long) {
+        val map = load(context)
+        val key = keyFor(item)
+        val nearEnd = durationMs > 0 && positionMs >= durationMs - END_GUARD_MS
+        if (positionMs < MIN_RESUME_MS || nearEnd) {
+            if (map.remove(key) == null) return
+        } else {
+            if (map[key] == positionMs) return
+            map[key] = positionMs
+        }
+        flush(context, map)
+    }
+
+    /** Forget one video's position, e.g. when it plays to the end. */
+    fun clear(context: Context, item: MediaItem) {
+        val map = load(context)
+        if (map.remove(keyFor(item)) != null) flush(context, map)
+    }
+}

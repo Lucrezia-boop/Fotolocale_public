@@ -25,6 +25,12 @@ color extraction, AndroidX Biometric for locks) run entirely on-device.
   up as its own album) **or overwrite the original**. Overwriting a file the
   app doesn't own always shows one system confirmation dialog; that dialog is
   imposed by Android and cannot be skipped by any app.
+- **Video resume**: reopening a video continues from where it was left off,
+  the way VLC does, instead of restarting at zero. The position is remembered
+  per file (keyed by size, duration and name, so it survives a library rescan
+  or an overwrite), saved every few seconds and again on exit, and cleared
+  once the video is watched to the end. A video barely started, under five
+  seconds in, still opens from the beginning.
 - **Markup** on photos: draw freehand with a finger, adjustable thickness,
   eight preset colors plus a hue/saturation wheel with a lightness slider for
   any color at all. Undo removes the last stroke, Clear removes them all.

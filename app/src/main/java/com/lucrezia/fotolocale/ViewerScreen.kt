@@ -487,6 +487,12 @@ private fun VideoPage(
     var ended by remember(m.id) { mutableStateOf(false) }
     var skipFlash by remember(m.id) { mutableStateOf(0) } // -1 back, 1 forward
 
+    // Resume like VLC: the saved position is read once, applied as soon as the
+    // player reports a length (VLC cannot seek before the media is parsed),
+    // and thereafter kept current so leaving mid-video returns here next time.
+    val resumeTarget = remember(m.id) { ResumeStore.positionFor(context, m) }
+    var resumeApplied by remember(m.id) { mutableStateOf(resumeTarget <= 0L) }
+
     DisposableEffect(m.id) {
         // VLC's native engine cannot open Android content:// uris directly
         // (no access to the content resolver), which leaves playback stuck at
@@ -512,12 +518,30 @@ private fun VideoPage(
                 MediaPlayer.Event.EndReached -> {
                     playing = false
                     ended = true
+                    // Watched to the end: drop the bookmark so it starts fresh.
+                    ResumeStore.clear(context, m)
                 }
-                MediaPlayer.Event.LengthChanged -> lengthMs = player.length
+                MediaPlayer.Event.LengthChanged -> {
+                    lengthMs = player.length
+                    // First length report means the media is parsed and can be
+                    // sought. Jump to the saved spot exactly once.
+                    if (!resumeApplied && resumeTarget in 1 until player.length) {
+                        player.time = resumeTarget
+                        positionMs = resumeTarget
+                    }
+                    resumeApplied = true
+                }
             }
         }
         player.play()
         onDispose {
+            // Persist the last live position before the player goes away. Read
+            // time before stop(), which resets it to 0.
+            val pos = player.time
+            val len = if (player.length > 0) player.length else lengthMs
+            if (!ended && pos > 0) {
+                ResumeStore.save(context, m, pos, len)
+            }
             player.setEventListener(null)
             player.stop()
             player.detachViews()
@@ -538,12 +562,22 @@ private fun VideoPage(
         }
     }
 
-    // Position poller for the seek bar.
+    // Position poller for the seek bar. Also snapshots the resume point every
+    // few seconds so a resume survives the app being killed outright, where
+    // onDispose never runs. The store itself skips no-op and near-start writes.
     LaunchedEffect(m.id) {
+        var sinceSaveMs = 0L
         while (true) {
             if (!seeking) {
                 positionMs = player.time
                 if (lengthMs <= 0L) lengthMs = player.length
+            }
+            if (resumeApplied && !ended && playing) {
+                sinceSaveMs += 250
+                if (sinceSaveMs >= 3000) {
+                    sinceSaveMs = 0
+                    ResumeStore.save(context, m, player.time, player.length)
+                }
             }
             delay(250)
         }
