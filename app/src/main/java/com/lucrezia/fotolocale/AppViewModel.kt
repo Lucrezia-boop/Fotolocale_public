@@ -37,6 +37,42 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var permissionGranted by mutableStateOf(false)
         private set
 
+    /**
+     * Remembered scroll position for each grid, so returning from a photo or
+     * an album lands where it was left instead of snapped back to the top.
+     *
+     * The grid leaves composition entirely when a viewer or album opens on top
+     * of it (only the topmost screen is drawn), which discards any state held
+     * inside the composable. Parking the LazyGridState here, on the view model
+     * that outlives navigation, is what carries the position across. Keyed by
+     * album id, with a fixed key for the home list, so each grid keeps its own
+     * place. These are pure UI scratch state and are deliberately not persisted.
+     */
+    private val gridStates = mutableMapOf<String, androidx.compose.foundation.lazy.grid.LazyGridState>()
+
+    fun gridStateFor(key: String): androidx.compose.foundation.lazy.grid.LazyGridState =
+        gridStates.getOrPut(key) { androidx.compose.foundation.lazy.grid.LazyGridState() }
+
+    /**
+     * The media id a grid should reveal on its next composition, set when the
+     * viewer closes. Swiping through the pager and pressing back should land on
+     * the item actually left on, not the one first opened, so the viewer
+     * records where it ended here and the grid consumes it once. Null means no
+     * pending alignment; the grid keeps its remembered scroll position instead.
+     */
+    var gridReturnTarget by mutableStateOf<Long?>(null)
+        private set
+
+    fun requestGridReveal(mediaId: Long) {
+        gridReturnTarget = mediaId
+    }
+
+    fun consumeGridReveal(): Long? {
+        val t = gridReturnTarget
+        gridReturnTarget = null
+        return t
+    }
+
     /** A single item opened from outside the app (Open With), never persisted. */
     var externalItem by mutableStateOf<MediaItem?>(null)
 

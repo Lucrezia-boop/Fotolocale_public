@@ -49,6 +49,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -148,8 +149,17 @@ fun ViewerScreen(
         }
         onDispose { }
     }
+    // The item currently shown, tracked live so the teardown below can record
+    // where the viewer was left. rememberUpdatedState keeps onDispose reading
+    // the final page rather than the one captured when the effect first ran.
+    val currentIdOnExit = rememberUpdatedState(
+        items.getOrNull(pager.currentPage.coerceIn(0, items.size - 1))?.id
+    )
     DisposableEffect(Unit) {
         onDispose {
+            // Ask the grid underneath to reveal whatever was last on screen, so
+            // paging through photos and pressing back returns to the right one.
+            currentIdOnExit.value?.let { vm.requestGridReveal(it) }
             view.context.findActivity()?.window?.let { win ->
                 WindowCompat.getInsetsController(win, view)
                     .show(WindowInsetsCompat.Type.systemBars())

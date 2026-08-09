@@ -25,6 +25,10 @@ color extraction, AndroidX Biometric for locks) run entirely on-device.
   up as its own album) **or overwrite the original**. Overwriting a file the
   app doesn't own always shows one system confirmation dialog; that dialog is
   imposed by Android and cannot be skipped by any app.
+- **Scroll position kept**: opening a photo or album and coming back returns
+  to the same place in the grid instead of jumping to the top. Paging through
+  photos in the viewer and pressing back lands on the one left on, not the one
+  first opened. Both the home screen and each album remember their own place.
 - **Video resume**: reopening a video continues from where it was left off,
   the way VLC does, instead of restarting at zero. The position is remembered
   per file (keyed by size, duration and name, so it survives a library rescan

@@ -69,6 +69,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -179,6 +180,7 @@ fun AlbumsScreen(
 
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(150.dp),
+                state = vm.gridStateFor("__home__"),
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -351,6 +353,44 @@ fun AlbumScreen(
     val sorted = remember(filtered, rules) { filtered.sortedWith(comparatorFor(rules)) }
     val sections = remember(sorted, rules) { buildSections(sorted, rules.firstOrNull()) }
 
+    val gridState = vm.gridStateFor(albumId)
+
+    // The flat order the grid actually emits: one header per section, then its
+    // items. Finding a media id here gives its true scroll index, headers and
+    // all, without tracking spans by hand. Rebuilt only when the sections do.
+    val layoutIndexOf = remember(sections) {
+        val index = HashMap<Long, Int>()
+        var pos = 0
+        sections.forEach { sec ->
+            pos++ // the section header occupies one slot
+            sec.items.forEach { m ->
+                index[m.id] = pos
+                pos++
+            }
+        }
+        index
+    }
+
+    // When the viewer closes it names the item it ended on. Reveal it once, so
+    // paging through photos and pressing back lands on the right one. If it is
+    // already on screen the position is left untouched, so an ordinary open and
+    // close keeps the exact pixel offset the remembered state carries.
+    LaunchedEffect(sections) {
+        val target = vm.consumeGridReveal() ?: return@LaunchedEffect
+        val idx = layoutIndexOf[target] ?: return@LaunchedEffect
+        // Let the grid restore its remembered position first. Reading layout on
+        // the same frame the effect launches can see an empty list, which would
+        // trigger a needless scroll and lose the exact offset on a plain open
+        // and close. One settled frame makes the visibility check trustworthy.
+        withFrameNanos { }
+        // Only scroll when the item is not already showing. An ordinary open
+        // and close leaves it visible, so its exact offset is kept; a scroll
+        // only happens when the user paged to something now off screen.
+        val visible = gridState.layoutInfo.visibleItemsInfo
+        val alreadyVisible = visible.any { it.index == idx }
+        if (!alreadyVisible) gridState.scrollToItem(idx)
+    }
+
     var selected by remember(albumId) { mutableStateOf(setOf<Long>()) }
     val selecting = selected.isNotEmpty()
     var showSort by remember { mutableStateOf(false) }
@@ -492,6 +532,7 @@ fun AlbumScreen(
             } else {
                 LazyVerticalGrid(
                     columns = GridCells.Adaptive(104.dp),
+                    state = gridState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
