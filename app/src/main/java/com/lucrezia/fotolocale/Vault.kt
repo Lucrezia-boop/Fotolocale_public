@@ -288,6 +288,27 @@ object Vault {
         return vault.copy(albums = albums, items = remaining)
     }
 
+    /**
+     * Reassigns hidden items to another locked album. No file moves: the
+     * items stay in the vault and only change which album they belong to.
+     */
+    fun reassign(
+        vault: VaultData,
+        lids: List<Long>,
+        albumId: String,
+        albumTitle: String,
+        relPath: String
+    ): VaultData {
+        val set = lids.toSet()
+        val items = vault.items.map {
+            if (it.lid in set) it.copy(albumId = albumId, relPath = relPath) else it
+        }
+        val withTarget = if (vault.albums.any { it.id == albumId }) vault.albums
+        else vault.albums + VaultAlbum(albumId, albumTitle)
+        val albums = withTarget.filter { a -> items.any { it.albumId == a.id } }
+        return vault.copy(albums = albums, items = items)
+    }
+
     /** Deletes an entire vault album with all its hidden files. */
     fun removeAlbum(context: Context, vault: VaultData, albumId: String): VaultData {
         val lids = vault.items.filter { it.albumId == albumId }.map { it.lid }
@@ -297,14 +318,18 @@ object Vault {
 
     /**
      * Moves the given hidden items back into the system gallery (MediaStore),
-     * restoring the original folder where possible. Returns the vault without
-     * the successfully restored items (albums pruned when emptied).
+     * restoring the original folder where possible. With [targetRelPath] set,
+     * items go to exactly that folder and nowhere else: an item the folder
+     * refuses stays hidden rather than landing somewhere unexpected. Returns
+     * the vault without the successfully restored items (albums pruned when
+     * emptied).
      */
     fun restoreItems(
         context: Context,
         vault: VaultData,
         toRestore: List<VaultItem>,
-        onProgress: ProgressFn = { _, _, _, _ -> }
+        onProgress: ProgressFn = { _, _, _, _ -> },
+        targetRelPath: String? = null
     ): VaultData {
         val d = dir(context)
         val restored = ArrayList<Long>()
@@ -338,7 +363,8 @@ object Vault {
                 null
             }
 
-            val target = (if (item.relPath.isNotBlank()) tryInsert(item.relPath) else null)
+            val target = if (targetRelPath != null) tryInsert(targetRelPath)
+            else (if (item.relPath.isNotBlank()) tryInsert(item.relPath) else null)
                 ?: tryInsert(fallback)
             if (target == null) {
                 itemsDone += 1

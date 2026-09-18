@@ -41,6 +41,8 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -48,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,15 +80,53 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-private enum class VideoTab(val label: String) { ADJUST("Adjust"), FILTERS("Filters"), CROP("Crop") }
+private enum class VideoTab(val label: String) {
+    ADJUST("Adjust"), FILTERS("Filters"), CROP("Crop"), SPEED("Speed")
+}
+
+/**
+ * Speed stops for the slider, symmetric around 1x: every notch is a factor a
+ * person would actually pick, and 1x sits dead centre.
+ */
+private val SPEED_STOPS = listOf(
+    1f / 16, 1f / 12, 1f / 8, 1f / 6, 1f / 4, 1f / 3, 1f / 2, 2f / 3, 3f / 4,
+    1f,
+    1.25f, 1.5f, 2f, 3f, 4f, 6f, 8f, 12f, 16f
+)
+private val SPEED_ONE = SPEED_STOPS.indexOf(1f)
+
+/** MP4 track durations overflow past about 13 hours; stay clear of it. */
+private const val MAX_OUTPUT_MS = 12L * 3600L * 1000L
+
+private fun trimNum(f: Float): String {
+    val r = (f * 100).roundToInt() / 100f
+    return if (abs(r - r.roundToInt()) < 0.001f) r.roundToInt().toString()
+    else String.format(Locale.US, "%.2f", r).trimEnd('0').trimEnd('.')
+}
+
+/** "1/4x" for clean fractions, "0.67x" otherwise. */
+private fun speedMain(f: Float): String {
+    if (f >= 1f) return "${trimNum(f)}x"
+    val inv = 1f / f
+    return if (abs(inv - inv.roundToInt()) < 0.01f) "1/${inv.roundToInt()}x" else "${trimNum(f)}x"
+}
+
+private fun speedSub(f: Float): String = when {
+    abs(f - 1f) < 0.001f -> "original speed"
+    f > 1f -> "${trimNum(f)}x faster"
+    else -> "${trimNum(1f / f)}x slower"
+}
 
 private val FULL_CROP = listOf(0f, 0f, 1f, 1f)
 
 private fun fmtMs(ms: Long): String {
     val s = (ms / 1000).coerceAtLeast(0)
-    return String.format(Locale.US, "%d:%02d", s / 60, s % 60)
+    return if (s >= 3600) String.format(Locale.US, "%d:%02d:%02d", s / 3600, (s % 3600) / 60, s % 60)
+    else String.format(Locale.US, "%d:%02d", s / 60, s % 60)
 }
 
 private fun rotateQuarters(src: Bitmap, quarters: Int): Bitmap {
@@ -123,6 +164,14 @@ fun VideoEditorScreen(
     var rotQ by remember { mutableStateOf(0) }
     var crop by remember { mutableStateOf(FULL_CROP) }
     var tab by remember { mutableStateOf(VideoTab.ADJUST) }
+    var speedIdx by remember { mutableIntStateOf(SPEED_ONE) }
+    var keepAudio by remember { mutableStateOf(true) }
+    val speed = SPEED_STOPS[speedIdx]
+    val untrimmed = startMs <= 0L && endMs >= durationMs
+    val outputMs = ((endMs - startMs) / speed.toDouble()).roundToLong()
+    // Slow-down of the whole clip with the pixels untouched: frames are
+    // copied as they are, so nothing is lost.
+    val lossless = speed <= 1f && untrimmed && params == ColorParams() && crop == FULL_CROP
 
     var frame by remember { mutableStateOf<Bitmap?>(null) }
     var strip by remember { mutableStateOf<List<Bitmap>>(emptyList()) }
@@ -183,7 +232,10 @@ fun VideoEditorScreen(
         endUs = endMs * 1000L,
         cropL = crop[0], cropT = crop[1], cropR = crop[2], cropB = crop[3],
         rotateQuarters = rotQ,
-        params = params
+        params = params,
+        speed = speed,
+        keepAudio = keepAudio,
+        untrimmed = untrimmed
     )
 
     suspend fun render(): Pair<File, VideoEditResult>? {
@@ -205,7 +257,15 @@ fun VideoEditorScreen(
         return Pair(temp, result)
     }
 
+    /** Refuses renders MP4 cannot hold; true when it is safe to go ahead. */
+    fun lengthOk(): Boolean {
+        if (outputMs <= MAX_OUTPUT_MS) return true
+        actions.toast("Result would run over 12 hours: pick a smaller slow-down or trim first")
+        return false
+    }
+
     fun saveCopy() {
+        if (!lengthOk()) return
         scope.launch {
             val r = render() ?: return@launch
             val (temp, res) = r
@@ -230,6 +290,7 @@ fun VideoEditorScreen(
     }
 
     fun saveOverwrite() {
+        if (!lengthOk()) return
         scope.launch {
             val r = render() ?: return@launch
             val (temp, res) = r
@@ -438,6 +499,65 @@ fun VideoEditorScreen(
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(onClick = { crop = FULL_CROP }) { Text("Reset crop") }
+                    }
+                    VideoTab.SPEED -> Column(Modifier.padding(horizontal = 16.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                speedMain(speed),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = if (speedIdx != SPEED_ONE) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                speedSub(speed),
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { speedIdx = SPEED_ONE },
+                                enabled = speedIdx != SPEED_ONE
+                            ) { Text("Reset") }
+                        }
+                        Slider(
+                            value = speedIdx.toFloat(),
+                            onValueChange = {
+                                speedIdx = it.roundToInt().coerceIn(0, SPEED_STOPS.lastIndex)
+                            },
+                            valueRange = 0f..SPEED_STOPS.lastIndex.toFloat(),
+                            steps = SPEED_STOPS.size - 2
+                        )
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("16x slower", style = MaterialTheme.typography.labelSmall)
+                            Text("16x faster", style = MaterialTheme.typography.labelSmall)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Switch(checked = keepAudio, onCheckedChange = { keepAudio = it })
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Keep audio",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "result ${fmtMs(outputMs)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (outputMs > MAX_OUTPUT_MS) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Text(
+                            when {
+                                speedIdx == SPEED_ONE -> "Saves a permanent copy at the chosen speed."
+                                lossless -> "Every original frame is kept untouched: no quality loss."
+                                speed < 1f -> "Re-encoded at source quality or better (trim, crop or color is set)."
+                                else -> "Re-encoded at source quality or better, up to 60 fps."
+                            },
+                            style = MaterialTheme.typography.bodySmall
+                        )
                     }
                 }
                 Spacer(Modifier.height(8.dp))

@@ -260,48 +260,86 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------------ physical move
 
     /**
-     * Physically moves items into another folder album by rewriting their
-     * MediaStore RELATIVE_PATH. Hidden (vault) items are skipped; unlock
-     * first. onDone(movedCount, skippedHiddenCount); movedCount -1 = system
-     * permission dialog was cancelled.
+     * Physically moves a selection into another folder album.
+     *
+     * Public items get their MediaStore RELATIVE_PATH rewritten (one system
+     * confirmation). Hidden items leave the vault one by one, without
+     * unlocking their album: into an unlocked album they are written straight
+     * into its folder and become visible again; into another locked album
+     * they only change album inside the vault and stay hidden. The source
+     * album keeps its lock and everything else in it.
+     *
+     * onDone(moved, failed, cancelled): cancelled = the system dialog for the
+     * public part was dismissed; hidden items already moved stay moved.
      */
     fun moveItems(
         items: List<MediaItem>,
+        targetAlbumId: String,
+        targetTitle: String,
         targetRelPath: String,
         requestWrite: (List<Uri>, (Boolean) -> Unit) -> Unit,
-        onDone: (Int, Int) -> Unit
+        onDone: (Int, Int, Boolean) -> Unit
     ) {
+        val priv = items.filter { it.isPrivate && it.bucket != targetAlbumId }
         val pub = items.filterNot { it.isPrivate }
-        val skipped = items.size - pub.size
-        if (pub.isEmpty()) {
-            onDone(0, skipped)
-            return
-        }
-        requestWrite(pub.map { it.uri }) { ok ->
-            if (!ok) {
-                onDone(-1, skipped)
-            } else {
-                viewModelScope.launch {
-                    transfer = TransferState("Moving to album", 0, 0, 0, pub.size)
-                    var moved = 0
-                    val resolver = getApplication<Application>().contentResolver
-                    withContext(Dispatchers.IO) {
-                        pub.forEachIndexed { i, m ->
-                            try {
-                                val values = ContentValues().apply {
-                                    put(MediaStore.MediaColumns.RELATIVE_PATH, targetRelPath)
-                                }
-                                resolver.update(m.uri, values, null, null)
-                                moved += 1
-                            } catch (e: Exception) {
-                                // name clash or invalid target for this media type
-                            }
-                            transfer = TransferState("Moving to album", 0, 0, i + 1, pub.size)
-                        }
+        val targetLocked = prefs.configs[targetAlbumId]?.locked == true
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            var movedHidden = 0
+            var failedHidden = 0
+            if (priv.isNotEmpty()) {
+                val lids = priv.map { it.id }.toSet()
+                val chosen = vault.items.filter { it.lid in lids }
+                if (targetLocked) {
+                    commitVault(Vault.reassign(vault, chosen.map { it.lid }, targetAlbumId, targetTitle, targetRelPath))
+                    movedHidden = chosen.size
+                } else {
+                    transfer = TransferState("Moving out of the vault", 0, 0, 0, chosen.size)
+                    val nv = withContext(Dispatchers.IO) {
+                        Vault.restoreItems(
+                            app, vault, chosen,
+                            progressFn("Moving out of the vault"),
+                            targetRelPath = targetRelPath
+                        )
                     }
+                    val left = nv.items.map { it.lid }.toSet()
+                    movedHidden = chosen.count { it.lid !in left }
+                    failedHidden = chosen.size - movedHidden
+                    commitVault(nv)
                     transfer = null
                     rescan()
-                    onDone(moved, skipped)
+                }
+            }
+            if (pub.isEmpty()) {
+                onDone(movedHidden, failedHidden, false)
+                return@launch
+            }
+            requestWrite(pub.map { it.uri }) { ok ->
+                if (!ok) {
+                    onDone(movedHidden, failedHidden, true)
+                } else {
+                    viewModelScope.launch {
+                        transfer = TransferState("Moving to album", 0, 0, 0, pub.size)
+                        var moved = 0
+                        val resolver = app.contentResolver
+                        withContext(Dispatchers.IO) {
+                            pub.forEachIndexed { i, m ->
+                                try {
+                                    val values = ContentValues().apply {
+                                        put(MediaStore.MediaColumns.RELATIVE_PATH, targetRelPath)
+                                    }
+                                    resolver.update(m.uri, values, null, null)
+                                    moved += 1
+                                } catch (e: Exception) {
+                                    // name clash or invalid target for this media type
+                                }
+                                transfer = TransferState("Moving to album", 0, 0, i + 1, pub.size)
+                            }
+                        }
+                        transfer = null
+                        rescan()
+                        onDone(movedHidden + moved, failedHidden + (pub.size - moved), false)
+                    }
                 }
             }
         }

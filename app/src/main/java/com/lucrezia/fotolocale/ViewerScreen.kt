@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
@@ -30,8 +32,10 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilledIconToggleButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,6 +65,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -76,6 +81,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.Configuration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
@@ -446,7 +452,8 @@ private fun fmtTime(ms: Long): String {
 
 /**
  * libVLC-backed player: broad codec support, volume gain to 200%, double-tap
- * either half of the screen to skip back/forward, playback speed control.
+ * either half of the screen to skip back/forward, playback speed control,
+ * loop mode.
  */
 @Composable
 private fun VideoPage(
@@ -496,6 +503,26 @@ private fun VideoPage(
     var volume by remember(m.id) { mutableIntStateOf(100) } // 0..200 %
     var ended by remember(m.id) { mutableStateOf(false) }
     var skipFlash by remember(m.id) { mutableStateOf(0) } // -1 back, 1 forward
+    var loop by remember { mutableStateOf(PlayerPrefs.loop(context)) }
+
+    // Display aspect of the video (rotation and pixel shape applied), 0 until
+    // libVLC has parsed the track. The surface is sized to it, see below.
+    var videoAspect by remember(m.id) { mutableFloatStateOf(0f) }
+    var frameDurMs by remember(m.id) { mutableLongStateOf(0L) }
+    var surfaceSize by remember(m.id) { mutableStateOf(IntSize.Zero) }
+
+    // Re-arming: libVLC keeps a finished input around as a dead thread, and
+    // every later play or seek is sent to that dead thread and ignored. That
+    // was the frozen end state. The fix is to load the media afresh the
+    // moment it ends, then either park it paused on its last frame (normal)
+    // or let it run from the start (loop). While a reload is in flight the
+    // user's intent is recorded here and applied once the input is live.
+    var rearming by remember(m.id) { mutableStateOf(false) }
+    var rearmPause by remember(m.id) { mutableStateOf(false) }
+    var rearmSeekMs by remember(m.id) { mutableLongStateOf(-1L) }
+
+    // The descriptor behind the current Media, replaced on every reload.
+    val afdHolder = remember(m.id) { arrayOfNulls<AssetFileDescriptor>(1) }
 
     // Resume like VLC: the saved position is read once, applied as soon as the
     // player reports a length (VLC cannot seek before the media is parsed),
@@ -503,19 +530,24 @@ private fun VideoPage(
     val resumeTarget = remember(m.id) { ResumeStore.positionFor(context, m) }
     var resumeApplied by remember(m.id) { mutableStateOf(resumeTarget <= 0L) }
 
-    DisposableEffect(m.id) {
-        // VLC's native engine cannot open Android content:// uris directly
-        // (no access to the content resolver), which leaves playback stuck at
-        // 0:00. Hand it an open file descriptor instead and keep that
-        // descriptor alive for the whole playback (VLC does not dup it).
+    /**
+     * Hands libVLC a fresh Media. VLC's native engine cannot open Android
+     * content:// uris directly (no access to the content resolver), which
+     * leaves playback stuck at 0:00, so it gets an open file descriptor
+     * instead, kept alive for the whole playback (VLC does not dup it). A new
+     * descriptor per load also means a reload never inherits a read position
+     * parked at the end of the file.
+     */
+    fun loadMedia() {
+        val old = afdHolder[0]
         var afd: AssetFileDescriptor? = null
         val media = if (m.uri.scheme == "content") {
-            val fd = try {
+            afd = try {
                 context.contentResolver.openAssetFileDescriptor(m.uri, "r")
             } catch (e: Exception) {
                 null
             }
-            afd = fd
+            val fd = afd
             if (fd != null) Media(libVlc, fd) else Media(libVlc, m.uri)
         } else {
             Media(libVlc, m.uri) // vault items are plain files; file:// works natively
@@ -523,14 +555,83 @@ private fun VideoPage(
         media.setHWDecoderEnabled(true, false)
         player.media = media
         media.release()
+        afdHolder[0] = afd
+        // Setting the new media has already torn down the old input.
+        try {
+            old?.close()
+        } catch (e: Exception) {
+        }
+    }
+
+    /** Reads the display aspect and frame duration once libVLC knows them. */
+    fun probeTrack() {
+        val t = try {
+            player.currentVideoTrack
+        } catch (e: Exception) {
+            null
+        } ?: return
+        if (frameDurMs <= 0L && t.frameRateNum > 0 && t.frameRateDen > 0) {
+            frameDurMs = (1000L * t.frameRateDen / t.frameRateNum).coerceAtLeast(1L)
+        }
+        if (videoAspect <= 0f && t.width > 0 && t.height > 0) {
+            // Orientations 4..7 transpose the picture, swapping its sides. The
+            // sample aspect stretches the stored width, whichever way it ends
+            // up facing on screen.
+            val sar = if (t.sarNum > 0 && t.sarDen > 0) t.sarNum.toFloat() / t.sarDen else 1f
+            val transposed = t.orientation in 4..7
+            videoAspect = if (transposed) t.height / (t.width * sar) else (t.width * sar) / t.height
+        }
+    }
+
+    fun frameMs(): Long {
+        if (frameDurMs <= 0L) probeTrack()
+        return if (frameDurMs > 0L) frameDurMs else 33L
+    }
+
+    fun rearm(pauseAtMs: Long) {
+        rearming = true
+        rearmPause = pauseAtMs >= 0L
+        rearmSeekMs = pauseAtMs
+        // Parking on the last frame starts playback for a moment; keep it silent.
+        if (rearmPause) player.volume = 0
+        loadMedia()
+        player.play()
+    }
+
+    fun finishRearm() {
+        if (!rearming) return
+        rearming = false
+        if (rearmPause) player.pause()
+        val seekTo = rearmSeekMs
+        if (seekTo >= 0L) {
+            player.time = seekTo
+            positionMs = seekTo
+        }
+        rearmPause = false
+        rearmSeekMs = -1L
+        player.volume = volume
+    }
+
+    DisposableEffect(m.id) {
+        loadMedia()
         player.setEventListener { ev ->
             when (ev.type) {
                 MediaPlayer.Event.EndReached -> {
-                    playing = false
-                    ended = true
                     // Watched to the end: drop the bookmark so it starts fresh.
                     ResumeStore.clear(context, m)
+                    if (loop) {
+                        rearm(-1L)
+                    } else {
+                        playing = false
+                        ended = true
+                        val len = if (lengthMs > 0) lengthMs else player.length
+                        positionMs = len.coerceAtLeast(0L)
+                        rearm((len - 2 * frameMs()).coerceAtLeast(0L))
+                    }
                 }
+                // The fresh input is live and seekable: apply what was asked.
+                MediaPlayer.Event.Playing -> finishRearm()
+                MediaPlayer.Event.Vout -> probeTrack()
                 MediaPlayer.Event.LengthChanged -> {
                     lengthMs = player.length
                     // First length report means the media is parsed and can be
@@ -549,7 +650,7 @@ private fun VideoPage(
             // time before stop(), which resets it to 0.
             val pos = player.time
             val len = if (player.length > 0) player.length else lengthMs
-            if (!ended && pos > 0) {
+            if (!ended && !rearming && pos > 0) {
                 ResumeStore.save(context, m, pos, len)
             }
             player.setEventListener(null)
@@ -558,18 +659,38 @@ private fun VideoPage(
             player.release()
             libVlc.release()
             try {
-                afd?.close()
+                afdHolder[0]?.close()
             } catch (e: Exception) {
             }
         }
     }
 
+    // A reload that never reaches Playing (unreadable file) must not leave
+    // the controls waiting forever.
+    LaunchedEffect(rearming) {
+        if (rearming) {
+            delay(4000)
+            if (rearming) {
+                rearming = false
+                rearmPause = false
+                rearmSeekMs = -1L
+                player.volume = volume
+            }
+        }
+    }
+
+    fun pauseNow() {
+        if (rearming) {
+            rearmPause = true
+        } else {
+            player.pause()
+        }
+        playing = false
+    }
+
     // If the pager scrolls this page out of the center, pause.
     LaunchedEffect(isCurrent) {
-        if (!isCurrent && playing) {
-            player.pause()
-            playing = false
-        }
+        if (!isCurrent && playing) pauseNow()
     }
 
     // Position poller for the seek bar. Also snapshots the resume point every
@@ -578,11 +699,12 @@ private fun VideoPage(
     LaunchedEffect(m.id) {
         var sinceSaveMs = 0L
         while (true) {
-            if (!seeking) {
+            if (!seeking && !rearming) {
                 positionMs = player.time
                 if (lengthMs <= 0L) lengthMs = player.length
             }
-            if (resumeApplied && !ended && playing) {
+            if (videoAspect <= 0f || frameDurMs <= 0L) probeTrack()
+            if (resumeApplied && !ended && playing && !rearming) {
                 sinceSaveMs += 250
                 if (sinceSaveMs >= 3000) {
                     sinceSaveMs = 0
@@ -590,6 +712,19 @@ private fun VideoPage(
                 }
             }
             delay(250)
+        }
+    }
+
+    // A paused picture is not redrawn by libVLC when its surface changes size
+    // (rotation). The surface keeps the video's aspect, so the old picture
+    // scales without distortion, and once the new size has reached libVLC a
+    // seek to the same instant repaints it sharp at the new resolution.
+    LaunchedEffect(surfaceSize) {
+        if (surfaceSize == IntSize.Zero) return@LaunchedEffect
+        delay(150)
+        if (!playing && !rearming && lengthMs > 0) {
+            val t = player.time
+            if (t >= 0) player.time = t
         }
     }
 
@@ -601,41 +736,52 @@ private fun VideoPage(
         }
     }
 
-    fun skipBy(deltaSec: Int) {
+    /** Seeks anywhere, including out of the end state; queued during a reload. */
+    fun seekTo(ms: Long) {
         val len = if (lengthMs > 0) lengthMs else Long.MAX_VALUE
-        player.time = (player.time + deltaSec * 1000L).coerceIn(0L, len)
-        positionMs = player.time
+        val t = ms.coerceIn(0L, len)
+        if (rearming) {
+            rearmSeekMs = t
+        } else {
+            player.time = t
+        }
+        positionMs = t
         ended = false
     }
 
-    fun frameMs(): Long {
-        val t = try { player.currentVideoTrack } catch (e: Exception) { null }
-        val num = t?.frameRateNum ?: 0
-        val den = t?.frameRateDen ?: 0
-        return if (num > 0 && den > 0) (1000L * den / num).coerceAtLeast(1L) else 33L
+    fun skipBy(deltaSec: Int) {
+        val from = if (rearming) positionMs else player.time.coerceAtLeast(0L)
+        seekTo(from + deltaSec * 1000L)
     }
 
     /** Moves exactly one frame; pauses first, as frame stepping implies. */
     fun stepFrame(dir: Int) {
-        if (playing) {
-            player.pause()
-            playing = false
-        }
-        val len = if (lengthMs > 0) lengthMs else Long.MAX_VALUE
-        player.time = (player.time + dir * frameMs()).coerceIn(0L, len)
-        positionMs = player.time
-        ended = false
+        if (rearming) return
+        if (playing) pauseNow()
+        seekTo(player.time + dir * frameMs())
     }
 
     fun togglePlay() {
+        if (rearming) {
+            // Flip what the reload will do once live. From the end state,
+            // play means from the top, which is where a fresh load starts.
+            rearmPause = !rearmPause
+            playing = !rearmPause
+            if (playing) {
+                if (ended) rearmSeekMs = -1L
+                ended = false
+                player.volume = volume
+            }
+            return
+        }
         if (ended) {
             player.time = 0L
+            positionMs = 0L
             player.play()
             playing = true
             ended = false
         } else if (playing) {
-            player.pause()
-            playing = false
+            pauseNow()
         } else {
             player.play()
             playing = true
@@ -643,21 +789,25 @@ private fun VideoPage(
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        // Rotation with a kept-alive activity (configChanges) broke SurfaceView
-        // rendering twice over: the surface geometry lagged the new bounds
-        // (video out of frame), and a surface destroy arriving mid-rotation
-        // could unbind VLC's video output entirely (audio over black).
-        // TextureView has neither problem: its backing texture survives
-        // resizes, so VLC paints continuously and re-fits the aspect on the
-        // layout change. This is the configuration VLC recommends for
-        // dynamic layouts.
+        // TextureView (attachViews' last argument) survives resizes, which a
+        // SurfaceView did not: with a kept-alive activity (configChanges) its
+        // geometry lagged rotation and a mid-rotation surface destroy could
+        // unbind VLC's output entirely. The view itself is sized to the
+        // video's aspect and centred, so black bars come from this box, and a
+        // paused picture that libVLC does not redraw still scales uniformly
+        // on rotation instead of being stretched to the new screen shape.
+        val surfaceShape = if (videoAspect > 0f) Modifier.aspectRatio(videoAspect)
+        else Modifier.fillMaxSize()
         AndroidView(
             factory = { ctx ->
                 VLCVideoLayout(ctx).also { layout ->
                     player.attachViews(layout, null, false, true)
                 }
             },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .align(Alignment.Center)
+                .then(surfaceShape)
+                .onSizeChanged { surfaceSize = it }
         )
 
         // Gesture layer: tap toggles controls+chrome, double-tap halves skip.
@@ -734,17 +884,13 @@ private fun VideoPage(
                     }
                     Slider(
                         value = if (seeking) seekTarget
-                        else if (lengthMs > 0) positionMs.toFloat() / lengthMs else 0f,
+                        else if (lengthMs > 0) (positionMs.toFloat() / lengthMs).coerceIn(0f, 1f) else 0f,
                         onValueChange = {
                             seeking = true
                             seekTarget = it
                         },
                         onValueChangeFinished = {
-                            if (lengthMs > 0) {
-                                player.time = (seekTarget * lengthMs).toLong()
-                                positionMs = player.time
-                                ended = false
-                            }
+                            if (lengthMs > 0) seekTo((seekTarget * lengthMs).toLong())
                             seeking = false
                         },
                         modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
@@ -765,7 +911,7 @@ private fun VideoPage(
                         )
                     }
                 }
-                // Speed, skip amount, volume gain.
+                // Speed, skip amount, loop, volume gain.
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -783,6 +929,21 @@ private fun VideoPage(
                         onClick = { skipIdx = (skipIdx + 1) % SKIPS.size },
                         label = { FixedLabel("\u00B1${SKIPS[skipIdx]} s", WIDEST_SKIP) }
                     )
+                    // Loop: filled accent when on, so its state reads at a glance.
+                    FilledIconToggleButton(
+                        checked = loop,
+                        onCheckedChange = {
+                            loop = it
+                            PlayerPrefs.setLoop(context, it)
+                        },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Repeat,
+                            if (loop) "Loop on" else "Loop off",
+                            Modifier.size(20.dp)
+                        )
+                    }
                     Icon(
                         Icons.AutoMirrored.Filled.VolumeUp, "Volume",
                         Modifier.size(18.dp),
@@ -792,16 +953,28 @@ private fun VideoPage(
                         value = volume.toFloat(),
                         onValueChange = {
                             volume = it.toInt()
-                            player.volume = volume
+                            if (!rearming) player.volume = volume
                         },
                         valueRange = 0f..200f,
-                        modifier = Modifier.width(120.dp)
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .widthIn(max = 180.dp)
                     )
-                    Text(
-                        "$volume%",
-                        color = Color.White,
-                        style = androidx.compose.material3.MaterialTheme.typography.labelSmall
-                    )
+                    // Fixed width so the flexible slider never twitches as the
+                    // figure changes length.
+                    Box(contentAlignment = Alignment.CenterEnd) {
+                        Text(
+                            "200%",
+                            color = Color.White,
+                            style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.alpha(0f)
+                        )
+                        Text(
+                            "$volume%",
+                            color = Color.White,
+                            style = androidx.compose.material3.MaterialTheme.typography.labelSmall
+                        )
+                    }
                     extraActions?.let {
                         Spacer(Modifier.weight(1f))
                         it()

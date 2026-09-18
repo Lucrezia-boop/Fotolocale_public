@@ -16,8 +16,8 @@ android {
             abiFilters.add("arm64-v8a")
         }          // Android 11+ (needed for MediaStore write/delete requests)
         targetSdk = 36       // Android 16
-        versionCode = 17
-        versionName = "1.6.1"
+        versionCode = 18
+        versionName = "1.7.0"
     }
 
     // One fixed key committed in the repo, shared with Specula. Every build

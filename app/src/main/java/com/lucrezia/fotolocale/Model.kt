@@ -411,6 +411,23 @@ object PrefsStore {
  * disk. Everything is held in memory and flushed to one small JSON file, so a
  * read during playback costs nothing.
  */
+/**
+ * Player settings that behave like a player's own mode switches: set once,
+ * kept for every video until changed, like VLC's repeat mode.
+ */
+object PlayerPrefs {
+    private const val FILE = "fotolocale_player"
+    private const val KEY_LOOP = "loop"
+
+    fun loop(context: Context): Boolean =
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(KEY_LOOP, false)
+
+    fun setLoop(context: Context, on: Boolean) {
+        context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_LOOP, on).apply()
+    }
+}
+
 object ResumeStore {
     private const val FILE_NAME = "fotolocale_resume.json"
 

@@ -406,6 +406,34 @@ fun AlbumScreen(
 
     val publicUnhidden = album.items.filterNot { it.isPrivate }
 
+    /**
+     * Moves the selection into [targetId]. Hidden items leaving the vault for
+     * an unlocked album need a fresh fingerprint/PIN first, since that makes
+     * them visible to every app again; the source album stays locked.
+     */
+    fun moveSelection(targetId: String, targetTitle: String, relPath: String, label: String) {
+        val sel = sorted.filter { it.id in selected }
+        val targetLocked = vm.prefs.configs[targetId]?.locked == true
+        val go = {
+            vm.moveItems(sel, targetId, targetTitle, relPath, actions.requestWrite) { moved, failed, cancelled ->
+                actions.toast(
+                    when {
+                        cancelled && moved > 0 -> "Moved $moved items; the rest was cancelled"
+                        cancelled -> "Move cancelled"
+                        failed > 0 -> "Moved $moved items; $failed could not go into that folder"
+                        else -> "Moved $moved items into $label"
+                    }
+                )
+                selected = emptySet()
+            }
+        }
+        if (sel.any { it.isPrivate } && !targetLocked) {
+            actions.authenticate("Move out of the vault") { go() }
+        } else {
+            go()
+        }
+    }
+
     fun deleteItems(items: List<MediaItem>, after: () -> Unit) {
         val priv = items.filter { it.isPrivate }.map { it.id }
         val pub = items.filterNot { it.isPrivate }.map { it.uri }
@@ -447,9 +475,12 @@ fun AlbumScreen(
                     }
                     var menu by remember { mutableStateOf(false) }
                     IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
+                    val selHasHidden = sorted.any { it.id in selected && it.isPrivate }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(
-                            text = { Text("Move to album\u2026") },
+                            text = {
+                                Text(if (selHasHidden) "Move out to album\u2026" else "Move to album\u2026")
+                            },
                             onClick = { menu = false; showAdd = true }
                         )
                         DropdownMenuItem(
@@ -680,19 +711,14 @@ fun AlbumScreen(
         )
     }
     if (showAdd) {
+        val hasHidden = sorted.any { it.id in selected && it.isPrivate }
         MoveToAlbumDialog(
             targets = albums.filter { it.id != albumId && isWritableAlbum(it) },
+            lockedIds = vm.prefs.configs.filterValues { it.locked }.keys,
+            movingOut = hasHidden,
             onPick = { target ->
                 showAdd = false
-                val sel = sorted.filter { it.id in selected }
-                vm.moveItems(sel, targetRelPath(target), actions.requestWrite) { moved, skipped ->
-                    when {
-                        moved < 0 -> actions.toast("Move cancelled")
-                        skipped > 0 -> actions.toast("Moved $moved items; $skipped hidden items skipped (unlock first)")
-                        else -> actions.toast("Moved $moved items")
-                    }
-                    selected = emptySet()
-                }
+                moveSelection(target.id, target.title, targetRelPath(target), "\u201C${target.title}\u201D")
             },
             onDismiss = { showAdd = false }
         )
@@ -701,16 +727,9 @@ fun AlbumScreen(
         NewAlbumDialog(
             onCreate = { name ->
                 showNewAlbum = false
-                vm.createAlbum(name)
-                val sel = sorted.filter { it.id in selected }
-                vm.moveItems(sel, defaultRelPath(name.trim()), actions.requestWrite) { moved, skipped ->
-                    when {
-                        moved < 0 -> actions.toast("Album created; move cancelled")
-                        skipped > 0 -> actions.toast("Moved $moved items into \u201C$name\u201D; $skipped hidden skipped")
-                        else -> actions.toast("Moved $moved items into \u201C$name\u201D")
-                    }
-                    selected = emptySet()
-                }
+                val clean = name.trim()
+                vm.createAlbum(clean)
+                moveSelection("bucket:$clean", clean, defaultRelPath(clean), "\u201C$clean\u201D")
             },
             onDismiss = { showNewAlbum = false }
         )
@@ -1030,11 +1049,13 @@ fun DeleteAlbumDialog(
 fun MoveToAlbumDialog(
     targets: List<AlbumRef>,
     onPick: (AlbumRef) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    lockedIds: Set<String> = emptySet(),
+    movingOut: Boolean = false
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Move to album") },
+        title = { Text(if (movingOut) "Move out to album" else "Move to album") },
         text = {
             if (targets.isEmpty()) {
                 Text("No other albums yet. Use \u201CNew album from selection\u201D instead.")
@@ -1044,13 +1065,19 @@ fun MoveToAlbumDialog(
                     modifier = Modifier.verticalScroll(rememberScrollState())
                 ) {
                     Text(
-                        "Items physically move into the chosen folder and leave this one. " +
-                                "Albums in the \u201Cnowrite\u201D home section cannot receive moves.",
+                        if (movingOut)
+                            "Hidden items leave the vault into the chosen album and show in the " +
+                                    "phone gallery again. This album stays locked with the rest of " +
+                                    "its items. A locked destination keeps them hidden."
+                        else
+                            "Items physically move into the chosen folder and leave this one. " +
+                                    "Albums in the \u201Cnowrite\u201D home section cannot receive moves.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     targets.forEach { a ->
                         Text(
-                            "${a.title}  (${a.items.size})",
+                            "${a.title}  (${a.items.size})" +
+                                    if (a.id in lockedIds) "  \u00B7 locked" else "",
                             style = MaterialTheme.typography.bodyLarge,
                             modifier = Modifier
                                 .fillMaxWidth()

@@ -165,6 +165,46 @@ Alternatively, open the folder in Android Studio and run it directly.
   back to a 4096 px cap only if the phone runs out of memory.
 - Videos play inline; editing is for images.
 
+## What's new in 1.7.0
+
+- **Video end state fixed.** A video played to the end used to freeze: no
+  seeking, play/pause dead until leaving and coming back. libVLC keeps a
+  finished input alive as a dead thread and silently drops every command sent
+  to it. The player now reloads the file the instant it ends and parks paused
+  on the last frame, so scrubbing back, frame-stepping and play all work.
+- **Loop button** in the player controls, filled in the accent colour when on.
+  It is a player mode, kept for every video until switched off.
+- **No stretched picture on rotation while paused.** libVLC does not redraw a
+  paused frame when the screen changes shape, so the old picture used to be
+  stretched to the new one. The video surface is now sized to the video's own
+  aspect (rotation and pixel shape included) with black bars around it, and
+  the paused frame is repainted sharp at the new size.
+- **Permanent speed change** in the video editor, new Speed tab: 1/16x to 16x
+  on a slider with 1x in the middle, a Keep audio switch and the resulting
+  length. Quality first:
+  - Slowing down a whole clip with no crop, colour or trim copies every
+    original frame untouched with stretched timing: no quality loss at all,
+    and fast. A rotate-only edit is lossless the same way.
+  - Everything else is re-encoded with at least the bits per frame the source
+    used (never under 0.25 bits per pixel), High profile and VBR where the
+    phone supports them. This also raises the quality of every other video
+    edit.
+  - Speed-ups keep one frame per slot up to 60 fps, so a 16x clip plays
+    smoothly instead of at hundreds of frames per second.
+  - Audio is time-stretched with its pitch kept (the same technique as
+    FFmpeg's atempo), streamed to disk so even a 16x slow-down of a long clip
+    never has to fit in memory. Surround is folded down to stereo.
+  - Results over 12 hours are refused, since MP4 track timing overflows soon
+    after.
+- **Move out of a locked album without unlocking it.** Select items in a
+  locked album (or the full vault), then Move out to album. After your
+  fingerprint or PIN they leave the vault straight into the chosen album and
+  show in the phone gallery again; the album you took them from stays locked
+  with everything else in it. Picking another locked album as destination
+  just moves them between hidden albums, no authentication needed. The
+  destination is always another album: putting them back in the locked
+  album's own folder would have them swept straight back into the vault.
+
 ## What's new in 1.4.6
 
 - **Rotation black screen actually fixed.** The video is now rendered on a
