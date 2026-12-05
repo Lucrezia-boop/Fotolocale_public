@@ -351,3 +351,7 @@ your currently installed build is signed with a key that no longer exists:
 1. In the old app, open the Vault page and **unlock every locked album**
    (files return to the phone gallery). The vault dies with an uninstall.
 2. Uninstall Fotolocale, install the 1.4 APK, re-lock your albums.
+
+## Collaborators
+
+Claude
